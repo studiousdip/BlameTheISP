@@ -3,8 +3,8 @@
     Real-time network monitor that shows where a connection problem is.
 
 .DESCRIPTION
-    Pings your router and internet targets, checks DNS, and shows a live dashboard
-    with a plain-language diagnosis. Saves a log and an HTML report with charts.
+    Tests your internet speed, pings your router and internet targets, checks DNS, and
+    shows a live dashboard with a plain-language diagnosis. Saves a log and an HTML report with charts.
 
     Works in Windows PowerShell 5.1 and PowerShell 7+ on Windows.
     Settings are in the CENTRAL CONFIGURATION section of this script.
@@ -23,7 +23,7 @@
     Monitors for 30 minutes without asking.
 
 .NOTES
-    Version : 1.1.0
+    Version : 1.2.0
     License : MIT
 #>
 
@@ -53,6 +53,15 @@ $Config = @{
         Modern = $true
     }
 
+    SpeedTest = @{
+        # Runs before monitoring starts. Press S while running to test again.
+        Enabled      = $true
+        SecondsEach  = 6
+        # Data limit for each direction. A faster line reaches it sooner and stops early.
+        MaxMegabytes = 250
+        Server       = "https://speed.cloudflare.com"
+    }
+
     Sound = @{
         # A soft sonar-style sound after each check. Press M while running to mute.
         Enabled = $true
@@ -74,7 +83,6 @@ $Config = @{
         RollingWindowSize = 10
         MaxEventHistory   = 10
         DashboardRefresh  = 1
-        SpeedWindowSize  = 10
         LossWindowSize   = 30
 
         # A spike must also exceed the average by this much, so 1 ms -> 2 ms is ignored.
@@ -147,8 +155,399 @@ $maxEventHistory =
 $dashboardRefresh =
     $Config.Monitoring.DashboardRefresh
 
-$speedWindowSize =
-    $Config.Monitoring.SpeedWindowSize
+# ============================================================
+# SPEED TEST
+# ============================================================
+# Moves real data to and from Cloudflare's speed test servers over several
+# connections at once. Pings are paused meanwhile, so they are not distorted.
+
+$global:speedTest = @{
+    Status       = "NONE"
+    Step         = ""
+    LiveMbps     = $null
+    DownloadMbps = $null
+    UploadMbps   = $null
+    TestedAt     = $null
+    Limited      = $false
+}
+
+$speedTestRequested = $false
+
+$speedWorkerScript = {
+
+    param($State, $Index, $Direction, $BaseUrl)
+
+    $bytes = $State.Bytes
+    $token = $State.Cancel.Token
+    $client = $null
+
+    try
+    {
+        Add-Type -AssemblyName System.Net.Http
+
+        $client = New-Object System.Net.Http.HttpClient
+        $client.Timeout = [timespan]::FromSeconds(30)
+
+        if ($Direction -eq "Download")
+        {
+            $buffer = New-Object 'byte[]' 131072
+            $headersOnly = [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead
+
+            # The server limits large downloads per hour (error 429), so step down in size.
+            $sizes = @(25000000, 5000000, 1000000)
+            $sizeIndex = 0
+
+            while (-not $State.Stop)
+            {
+                $response = $client.GetAsync("$BaseUrl/__down?bytes=$($sizes[$sizeIndex])", $headersOnly, $token).GetAwaiter().GetResult()
+
+                try
+                {
+                    if ([int]$response.StatusCode -eq 429 -and $sizeIndex -lt $sizes.Count - 1)
+                    {
+                        $sizeIndex++
+                        continue
+                    }
+
+                    $null = $response.EnsureSuccessStatusCode()
+                    $stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+
+                    do
+                    {
+                        $read = $stream.ReadAsync($buffer, 0, $buffer.Length, $token).GetAwaiter().GetResult()
+                        $bytes[$Index] += $read
+                    }
+                    while ($read -gt 0 -and -not $State.Stop)
+                }
+                finally
+                {
+                    $response.Dispose()
+                }
+            }
+        }
+        else
+        {
+            # Random data, so it can't be compressed on the way.
+            $data = New-Object 'byte[]' 4194304
+            (New-Object System.Random).NextBytes($data)
+            $size = 16384
+
+            while (-not $State.Stop)
+            {
+                $timer = [System.Diagnostics.Stopwatch]::StartNew()
+                $content = New-Object System.Net.Http.ByteArrayContent($data, 0, $size)
+                $response = $client.PostAsync("$BaseUrl/__up", $content, $token).GetAwaiter().GetResult()
+
+                try
+                {
+                    $null = $response.EnsureSuccessStatusCode()
+                    $bytes[$Index] += $size
+                }
+                finally
+                {
+                    $response.Dispose()
+                }
+
+                # Grow the chunks until each takes a fraction of a second.
+                if ($timer.Elapsed.TotalSeconds -lt 0.3)
+                {
+                    $size = [math]::Min($data.Length, $size * 2)
+                }
+            }
+        }
+    }
+    catch
+    {
+        if (-not $State.Stop)
+        {
+            $State.Error = $_.Exception.GetBaseException().Message
+        }
+    }
+    finally
+    {
+        if ($client)
+        {
+            $client.Dispose()
+        }
+    }
+}
+
+function Format-Mbps
+{
+    param([object]$Value)
+
+    if ($null -eq $Value)
+    {
+        return "-"
+    }
+
+    if ($Value -ge 100)
+    {
+        return "$([math]::Round($Value)) Mbps"
+    }
+
+    return "$([math]::Round($Value, 1)) Mbps"
+}
+
+# Returns the speed in Mbps, or $null when it could not be measured.
+function Measure-Speed
+{
+    param(
+        [string]$Direction,
+        [datetime]$StartTime
+    )
+
+    $workerCount = 6
+    $maxBytes = $Config.SpeedTest.MaxMegabytes * 1000000
+
+    $state = [hashtable]::Synchronized(@{
+        Stop   = $false
+        Error  = $null
+        Bytes  = New-Object 'long[]' $workerCount
+        Cancel = New-Object System.Threading.CancellationTokenSource
+    })
+
+    $workers = @(
+        for ($i = 0; $i -lt $workerCount; $i++)
+        {
+            $worker = [powershell]::Create()
+
+            $null = $worker.
+                AddScript($speedWorkerScript).
+                AddArgument($state).
+                AddArgument($i).
+                AddArgument($Direction).
+                AddArgument($Config.SpeedTest.Server)
+
+            @{ PowerShell = $worker; Handle = $worker.BeginInvoke() }
+        }
+    )
+
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    $nextUpdate = 0
+    $baseBytes = 0
+    $baseSeconds = 0
+    $speed = $null
+
+    try
+    {
+        while ($true)
+        {
+            Start-Sleep -Milliseconds 100
+
+            $seconds = $timer.Elapsed.TotalSeconds
+            $total = ($state.Bytes | Measure-Object -Sum).Sum
+
+            # Leave out the first moments, while the connections are still speeding up.
+            if ($baseSeconds -eq 0 -and $seconds -ge 1.5)
+            {
+                $baseSeconds = $seconds
+                $baseBytes = $total
+            }
+
+            if ($seconds -gt $baseSeconds -and $total -gt $baseBytes)
+            {
+                $speed = ($total - $baseBytes) * 8 / 1000000 / ($seconds - $baseSeconds)
+            }
+
+            $finished = @($workers | Where-Object { -not $_.Handle.IsCompleted }).Count -eq 0
+
+            if ($seconds -ge $Config.SpeedTest.SecondsEach -or $total -ge $maxBytes -or $finished)
+            {
+                break
+            }
+
+            if (Test-StopKey)
+            {
+                $script:stopRequested = $true
+                break
+            }
+
+            if ($seconds -ge $nextUpdate)
+            {
+                $nextUpdate = $seconds + 0.5
+                $global:speedTest.LiveMbps = $speed
+
+                # Before the first check, keep the monitoring clock at zero.
+                if ($null -eq $global:diagnosis.Since)
+                {
+                    $StartTime = Get-Date
+                }
+
+                if ($modernUi)
+                {
+                    Render-ModernDashboard -StartTime $StartTime
+                }
+            }
+        }
+    }
+    finally
+    {
+        $state.Stop = $true
+        $state.Cancel.Cancel()
+
+        foreach ($worker in $workers)
+        {
+            # A stuck connection is abandoned rather than waited for.
+            if ($worker.Handle.AsyncWaitHandle.WaitOne(1000))
+            {
+                $worker.PowerShell.Dispose()
+            }
+            else
+            {
+                $null = $worker.PowerShell.BeginStop($null, $null)
+            }
+        }
+    }
+
+    if ($null -eq $speed -and $state.Error)
+    {
+        if ($state.Error -match "429")
+        {
+            $global:speedTest.Limited = $true
+        }
+
+        Write-Log "Speed test ($Direction): $($state.Error)"
+    }
+
+    return $speed
+}
+
+function Invoke-SpeedTest
+{
+    param([datetime]$StartTime)
+
+    $result = $global:speedTest
+    $result.Status = "TESTING"
+    $result.Limited = $false
+    $result.DownloadMbps = $null
+    $result.UploadMbps = $null
+
+    # Windows PowerShell 5.1 allows only two connections per server by default.
+    [System.Net.ServicePointManager]::DefaultConnectionLimit =
+        [math]::Max(16, [System.Net.ServicePointManager]::DefaultConnectionLimit)
+
+    [System.Net.ServicePointManager]::SecurityProtocol =
+        [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+
+    if (-not $modernUi)
+    {
+        Write-Host "Testing internet speed (about $($Config.SpeedTest.SecondsEach * 2) seconds)..." -ForegroundColor Cyan
+    }
+
+    foreach ($direction in "Download", "Upload")
+    {
+        if ($stopRequested)
+        {
+            break
+        }
+
+        $result.Step = $direction
+        $result.LiveMbps = $null
+        $result["${direction}Mbps"] = Measure-Speed -Direction $direction -StartTime $StartTime
+    }
+
+    $result.TestedAt = Get-Date
+
+    if ($stopRequested)
+    {
+        # A test that was cut short would show misleading numbers.
+        $result.Status = "NONE"
+        $result.DownloadMbps = $null
+        $result.UploadMbps = $null
+    }
+    elseif ($null -eq $result.DownloadMbps -and $null -eq $result.UploadMbps)
+    {
+        $result.Status = "FAILED"
+        Add-Event "SPEED TEST FAILED"
+    }
+    else
+    {
+        $result.Status = "OK"
+        Add-Event "SPEED TEST | Download=$(Format-Mbps $result.DownloadMbps) | Upload=$(Format-Mbps $result.UploadMbps)"
+    }
+
+    # The pause must not count towards any diagnosis.
+    if ($null -ne $global:diagnosis.Since)
+    {
+        $global:diagnosis.Since = Get-Date
+    }
+
+    $script:speedTestRequested = $false
+}
+
+function Get-SpeedSummaryText
+{
+    $result = $global:speedTest
+
+    switch ($result.Status)
+    {
+        "OK"      { return "Download $(Format-Mbps $result.DownloadMbps) | Upload $(Format-Mbps $result.UploadMbps) | Tested $($result.TestedAt.ToString('HH:mm:ss'))" }
+        "FAILED"
+        {
+            if ($result.Limited)
+            {
+                return "Too many speed tests in a short time, try again in an hour"
+            }
+
+            return "The speed test server could not be reached"
+        }
+        "TESTING" { return "Testing..." }
+    }
+
+    return "Not tested"
+}
+
+function Get-SpeedRow
+{
+    param([int]$Width)
+
+    $result = $global:speedTest
+
+    $segments = switch ($result.Status)
+    {
+        "TESTING"
+        {
+            New-Segment "$($glyph.Dot) " "Accent"
+
+            if ($result.Step -eq "Upload")
+            {
+                New-Segment "Download " "Dim"
+                New-Segment "$(Format-Mbps $result.DownloadMbps)   " "Good"
+            }
+
+            New-Segment "Testing $($result.Step.ToLower())  " "Text"
+            New-Segment (Format-Mbps $result.LiveMbps) "Accent"
+            New-Segment "   pings are paused" "Dim"
+        }
+        "OK"
+        {
+            New-Segment "$($glyph.Dot) " "Good"
+            New-Segment "Download " "Dim"
+            New-Segment (Format-Mbps $result.DownloadMbps) "Good"
+            New-Segment "   Upload " "Dim"
+            New-Segment (Format-Mbps $result.UploadMbps) "Good"
+            New-Segment "   tested $($result.TestedAt.ToString('HH:mm:ss'))" "Dim"
+
+            if ($result.Limited)
+            {
+                New-Segment "   too many tests, try again in an hour" "Warn"
+            }
+        }
+        "FAILED"
+        {
+            New-Segment "$($glyph.Dot) " "Bad"
+            New-Segment (Get-SpeedSummaryText) "Bad"
+        }
+        default
+        {
+            New-Segment "$($glyph.Dot) " "Dim"
+            New-Segment "Not tested" "Dim"
+        }
+    }
+
+    Join-Segments $segments $Width
+}
 
 # ============================================================
 # SOUND
@@ -315,7 +714,7 @@ function Play-CheckSound
 # Symbols are built from character codes because Windows PowerShell 5.1
 # misreads non-ASCII text in scripts saved without a BOM.
 
-$appVersion = "1.1.0"
+$appVersion = "1.2.0"
 $esc = [char]27
 
 # Falls back to the classic display when the terminal has no ANSI support, or when
@@ -561,6 +960,12 @@ function Show-StartScreen
         Join-Segments @(New-Segment "") ($width - 4)
         Join-Segments @((New-Segment "Targets   " "Dim"), (New-Segment $targets)) ($width - 4)
         Join-Segments @((New-Segment "Reports   " "Dim"), (New-Segment "Saved in the logs folder")) ($width - 4)
+
+        if ($Config.SpeedTest.Enabled)
+        {
+            $limit = "Runs first, uses up to $($Config.SpeedTest.MaxMegabytes) MB each way"
+            Join-Segments @((New-Segment "Speed     " "Dim"), (New-Segment $limit)) ($width - 4)
+        }
     )
 
     Write-Host ""
@@ -775,6 +1180,8 @@ function Get-DashboardLines
         ) $inner
     ) $Width
 
+    $lines += Get-Panel "INTERNET SPEED" @(Get-SpeedRow $inner) $Width
+
     $lines += Get-Panel "TARGETS" @(Get-TargetTableRows $inner) $Width
 
     # Events use the height that is left: two borders and one footer line.
@@ -811,7 +1218,7 @@ function Get-DashboardLines
     if ($ctrlCHandled)
     {
         $footer += New-Segment " Ctrl+C" "Accent"
-        $footer += New-Segment " stop and save report  $($glyph.Middle) " "Dim"
+        $footer += New-Segment " stop and save  $($glyph.Middle) " "Dim"
 
         if ($sounds.Count -gt 0)
         {
@@ -825,6 +1232,9 @@ function Get-DashboardLines
             $footer += New-Segment " M" "Accent"
             $footer += New-Segment "$soundText  $($glyph.Middle) " "Dim"
         }
+
+        $footer += New-Segment " S" "Accent"
+        $footer += New-Segment " speed test  $($glyph.Middle) " "Dim"
     }
 
     $footer += New-Segment " Log: $(Split-Path -Leaf $global:logFilePath)" "Dim"
@@ -936,6 +1346,11 @@ function Render-ModernSummary
     if ($diagnosisRows.Count -eq 0)
     {
         $diagnosisRows = @(Join-Segments @(New-Segment "Not enough data" "Dim") $inner)
+    }
+
+    if ($global:speedTest.Status -ne "NONE")
+    {
+        $rows += Join-Segments @(New-Segment "Speed test : $(Get-SpeedSummaryText)" "Dim") $inner
     }
 
     Write-Host ""
@@ -1215,24 +1630,6 @@ function Initialize-Targets
             # Every successful ping this session, kept sorted for min / max / P95.
             SortedPings       = [System.Collections.Generic.List[double]]::new()
 
-            RecentDownloadSpeeds = @()
-            RecentUploadSpeeds   = @()
-
-            CurrentDownloadSpeed = "-"
-            CurrentUploadSpeed   = "-"
-
-            CurrentDownloadMbps  = $null
-            CurrentUploadMbps    = $null
-
-            AverageDownloadSpeed = "-"
-            AverageUploadSpeed   = "-"
-
-            PeakDownloadSpeed    = 0
-            PeakUploadSpeed      = 0
-
-            LowestDownloadSpeed  = 999999
-            LowestUploadSpeed    = 999999
-
             # ========================================================
             # HISTORICAL ANALYTICS
             # ========================================================
@@ -1262,8 +1659,6 @@ function Initialize-Targets
             JitterHistory      = [System.Collections.Generic.List[object]]::new()
             LossHistory        = [System.Collections.Generic.List[object]]::new()
 
-            DownloadHistory    = [System.Collections.Generic.List[object]]::new()
-            UploadHistory      = [System.Collections.Generic.List[object]]::new()
 
             TimestampHistory   = [System.Collections.Generic.List[object]]::new()
 
@@ -1736,155 +2131,6 @@ function Update-AlertProfile
 }
 
 # ============================================================
-# FUNCTION : UPDATE THROUGHPUT
-# ============================================================
-
-function Update-Throughput
-{
-    param(
-        [hashtable]$Stats,
-        [int]$PingMs
-    )
-
-    # ========================================================
-    # LATENCY-DERIVED THROUGHPUT ESTIMATE (NOT a speed test)
-    # ========================================================
-    # Formula below is a rough visual proxy only. Real throughput requires
-    # byte transfers (HTTP/iPerf/etc.). Treat DOWN/UP as "Est." everywhere.
-
-    # A reply under 1 ms is reported as 0, which has no meaningful estimate.
-    if ($PingMs -le 0)
-    {
-        $Stats.CurrentDownloadSpeed = "-"
-        $Stats.CurrentUploadSpeed   = "-"
-        $Stats.CurrentDownloadMbps  = $null
-        $Stats.CurrentUploadMbps    = $null
-
-        return
-    }
-
-    $downloadMbps =
-        [math]::Round(
-            1000 / $PingMs * 1.8,
-            2
-        )
-
-    $uploadMbps =
-        [math]::Round(
-            $downloadMbps * 0.28,
-            2
-        )
-
-    # ========================================================
-    # UNIT FORMATTER
-    # ========================================================
-
-    function Format-Speed
-    {
-        param([double]$Value)
-
-        if ($Value -lt 1)
-        {
-            return "$([math]::Round($Value * 1024,2)) Kbps"
-        }
-
-        return "$Value Mbps"
-    }
-
-    # ========================================================
-    # STORE CURRENT
-    # ========================================================
-
-    $Stats.CurrentDownloadSpeed =
-        Format-Speed $downloadMbps
-
-    $Stats.CurrentUploadSpeed =
-        Format-Speed $uploadMbps
-
-    $Stats.CurrentDownloadMbps = $downloadMbps
-    $Stats.CurrentUploadMbps   = $uploadMbps
-
-    # ========================================================
-    # STORE HISTORY
-    # ========================================================
-
-    $Stats.RecentDownloadSpeeds += $downloadMbps
-    $Stats.RecentUploadSpeeds += $uploadMbps
-
-    if ($Stats.RecentDownloadSpeeds.Count -gt $Config.Monitoring.SpeedWindowSize)
-    {
-        $Stats.RecentDownloadSpeeds =
-            $Stats.RecentDownloadSpeeds[
-                -$Config.Monitoring.SpeedWindowSize..-1
-            ]
-    }
-
-    if ($Stats.RecentUploadSpeeds.Count -gt $Config.Monitoring.SpeedWindowSize)
-    {
-        $Stats.RecentUploadSpeeds =
-            $Stats.RecentUploadSpeeds[
-                -$Config.Monitoring.SpeedWindowSize..-1
-            ]
-    }
-
-    # ========================================================
-    # AVERAGES
-    # ========================================================
-
-    $avgDown =
-        [math]::Round(
-            (
-                $Stats.RecentDownloadSpeeds |
-                Measure-Object -Average
-            ).Average,
-            2
-        )
-
-    $avgUp =
-        [math]::Round(
-            (
-                $Stats.RecentUploadSpeeds |
-                Measure-Object -Average
-            ).Average,
-            2
-        )
-
-    $Stats.AverageDownloadSpeed =
-        Format-Speed $avgDown
-
-    $Stats.AverageUploadSpeed =
-        Format-Speed $avgUp
-
-    # ========================================================
-    # PEAKS
-    # ========================================================
-
-    if ($downloadMbps -gt $Stats.PeakDownloadSpeed)
-    {
-        $Stats.PeakDownloadSpeed = $downloadMbps
-    }
-
-    if ($uploadMbps -gt $Stats.PeakUploadSpeed)
-    {
-        $Stats.PeakUploadSpeed = $uploadMbps
-    }
-
-    # ========================================================
-    # LOWEST
-    # ========================================================
-
-    if ($downloadMbps -lt $Stats.LowestDownloadSpeed)
-    {
-        $Stats.LowestDownloadSpeed = $downloadMbps
-    }
-
-    if ($uploadMbps -lt $Stats.LowestUploadSpeed)
-    {
-        $Stats.LowestUploadSpeed = $uploadMbps
-    }
-}
-
-# ============================================================
 # FUNCTION : PROCESS PING RESULT
 # ============================================================
 
@@ -1898,10 +2144,6 @@ function Process-PingResult
     if ($Result.Success)
     {
         $time = [int]$Result.ResponseTime
-
-        Update-Throughput `
-            -Stats $stats `
-            -PingMs $time
 
         $stats.Status = "ONLINE"
         $stats.CurrentPing = "$time ms"
@@ -2071,8 +2313,6 @@ function Process-PingResult
         $stats.PingHistory.Add($pingValue)
         $stats.JitterHistory.Add($jitterValue)
         $stats.LossHistory.Add($lossValue)
-        $stats.DownloadHistory.Add($stats.CurrentDownloadMbps)
-        $stats.UploadHistory.Add($stats.CurrentUploadMbps)
     }
     else
     {
@@ -2080,8 +2320,6 @@ function Process-PingResult
         $stats.PingHistory.Add($null)
         $stats.JitterHistory.Add($null)
         $stats.LossHistory.Add($lossValue)
-        $stats.DownloadHistory.Add($null)
-        $stats.UploadHistory.Add($null)
     }
 
     $stats.SampleHealthHistory.Add($stats.HealthStatus)
@@ -2226,6 +2464,10 @@ function Render-Analytics
         Write-Host "DNS" -ForegroundColor Yellow
         Write-Host (Get-DnsSummaryText)
     }
+
+    Write-Host ""
+    Write-Host "Internet Speed" -ForegroundColor Yellow
+    Write-Host (Get-SpeedSummaryText)
 
     Write-Host ""
     Write-Host "Diagnosis (share of session)" -ForegroundColor Yellow
@@ -2483,6 +2725,8 @@ function Render-DashboardHeader
         }
     }
 
+    Write-Host "Internet Speed  : $(Get-SpeedSummaryText)"
+
     $diagnosisColor = switch ($global:diagnosis.Level)
     {
         "OK"    { "Green" }
@@ -2654,8 +2898,6 @@ function Export-MonitorData
                 JitterMs   = $stats.JitterHistory[$i]
                 LossPct    = $stats.LossHistory[$i]
                 Health     = $stats.SampleHealthHistory[$i]
-                Download   = $stats.DownloadHistory[$i]
-                Upload     = $stats.UploadHistory[$i]
             }
         }
     }
@@ -2694,8 +2936,6 @@ function Export-MonitorData
                     JitterMs  = $stats.JitterHistory[$i]
                     LossPct   = $stats.LossHistory[$i]
                     Health    = $stats.SampleHealthHistory[$i]
-                    Download  = $stats.DownloadHistory[$i]
-                    Upload    = $stats.UploadHistory[$i]
                 }
             })
 
@@ -2725,6 +2965,11 @@ function Export-MonitorData
                 StartedUtc  = $StartTime.ToUniversalTime().ToString('o')
                 EndedUtc    = $EndTime.ToUniversalTime().ToString('o')
                 DurationMin = $durationMin
+            }
+            SpeedTest = [ordered]@{
+                Status       = $global:speedTest.Status
+                DownloadMbps = $global:speedTest.DownloadMbps
+                UploadMbps   = $global:speedTest.UploadMbps
             }
             Diagnosis = @(Get-DiagnosisSummary)
             Dns = [ordered]@{
@@ -2872,6 +3117,32 @@ function Generate-HtmlReport
     <div class='metric'>
         Failed Lookups:
         <span>$($dns.FailCount) of $($dns.SuccessCount + $dns.FailCount)</span>
+    </div>
+</div>
+"@
+    }
+
+    if ($global:speedTest.Status -ne "NONE")
+    {
+        $speed = $global:speedTest
+
+        $cardsHtml += @"
+<div class='card'>
+    <h2>Internet Speed</h2>
+
+    <div class='metric'>
+        Download:
+        <span>$(Format-Mbps $speed.DownloadMbps)</span>
+    </div>
+
+    <div class='metric'>
+        Upload:
+        <span>$(Format-Mbps $speed.UploadMbps)</span>
+    </div>
+
+    <div class='metric'>
+        Tested At:
+        <span>$($speed.TestedAt.ToString("HH:mm:ss"))</span>
     </div>
 </div>
 "@
@@ -3515,6 +3786,11 @@ function Test-StopKey
         {
             $script:soundOn = -not $script:soundOn
         }
+
+        if ($key.Key -eq 'S')
+        {
+            $script:speedTestRequested = $true
+        }
     }
 
     return $false
@@ -3535,8 +3811,26 @@ if ($modernUi)
     Write-Host "${esc}[?1049h${esc}[?25l" -NoNewline
 }
 
+if ($Config.SpeedTest.Enabled)
+{
+    Invoke-SpeedTest -StartTime (Get-Date)
+
+    # The monitoring time starts after the test.
+    $startTime = Get-Date
+}
+
 while (-not $stopRequested -and ((Get-Date) - $startTime).TotalSeconds -lt $durationSeconds)
 {
+    if ($speedTestRequested)
+    {
+        Invoke-SpeedTest -StartTime $startTime
+
+        if ($stopRequested)
+        {
+            break
+        }
+    }
+
     $runspaces = @()
 
     foreach ($target in $monitoringTargets)

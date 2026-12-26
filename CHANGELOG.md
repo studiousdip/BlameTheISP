@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0 - 2026-12-27
+
+- Real internet speed test for download and upload, before monitoring and with the S key
+- Speed results in the dashboard, session summary, HTML report and JSON export
+- Removed the Download and Upload columns from the exports. They were estimates based on ping, not real speeds
+
 ## 1.1.0 - 2026-12-27
 
 - New color dashboard with panels, a progress bar and graphs of recent pings

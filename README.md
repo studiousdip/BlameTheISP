@@ -12,6 +12,7 @@ A real-time network monitor for Windows that tells you **where** a connection pr
 ## Features
 
 - **Plain-language diagnosis**, such as `Router OK, internet failing: likely your modem or ISP`
+- **Real speed test** for download and upload, when it starts and whenever you press S
 - **Automatic router detection**, to separate home network faults from ISP faults
 - **Direct DNS checks** that bypass the Windows DNS cache
 - **Modern live dashboard** with status colors, a progress bar and a graph of recent pings
@@ -46,6 +47,14 @@ To skip the prompt:
 ```
 
 For built-in help, run `Get-Help .\PingMonitorRealtime.ps1 -Detailed`.
+
+## Speed test
+
+The script measures your download and upload speed before monitoring starts, which takes about 12 seconds. Press **S** at any time to test again; pings pause meanwhile, so the results don't affect each other.
+
+Each test moves real data: up to 250 MB each way on a fast connection. On a limited data plan, lower `SpeedTest.MaxMegabytes` or set `SpeedTest.Enabled` to `$false`.
+
+Results can differ from other speed test sites, because each uses its own servers. The server also limits how often one address can test; if you reach the limit, wait an hour.
 
 ## Report
 
@@ -83,6 +92,9 @@ Edit the `CENTRAL CONFIGURATION` section at the top of the script.
 | `Startup.DefaultMinutes` | 1 | Duration used when none is entered |
 | `Startup.AutoStartSeconds` | 10 | Countdown before starting automatically |
 | `Display.Modern` | `$true` | Use the color dashboard; `$false` shows plain text |
+| `SpeedTest.Enabled` | `$true` | Test the internet speed before monitoring |
+| `SpeedTest.SecondsEach` | 6 | Length of the download and upload tests |
+| `SpeedTest.MaxMegabytes` | 250 | Data limit for each direction |
 | `Sound.Enabled` | `$true` | Play a soft sound after each check |
 | `Sound.Volume` | 35 | Loudness of those sounds, 0 to 100 |
 | `MonitoringTargets` | Google DNS, Cloudflare | Hosts to ping |
@@ -97,7 +109,7 @@ Edit the `CENTRAL CONFIGURATION` section at the top of the script.
 
 ## Privacy
 
-The script pings the configured targets and sends DNS lookups for the test name to your DNS server. It uploads nothing. Logs and reports stay on your computer; they include your router's local IP address, so check them before sharing.
+The script pings the configured targets and sends DNS lookups for the test name to your DNS server. The speed test exchanges random data with Cloudflare's servers (`speed.cloudflare.com`), so Cloudflare sees your public IP address, as any website does. Your logs and reports are never uploaded. Logs and reports stay on your computer; they include your router's local IP address, so check them before sharing.
 
 ## Contributing
 
