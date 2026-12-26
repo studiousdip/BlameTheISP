@@ -1,0 +1,108 @@
+# PowerShell-NetworkLog
+
+A real-time network monitor for Windows that tells you **where** a connection problem is: your router, your ISP, or DNS. It's a single PowerShell script with nothing to install.
+
+```text
+Diagnosis       : All OK
+
+TARGET       STATE     HEALTH    PING     ROLL-AVG   MIN      MAX      P95      ROLL-JIT  LOSS    SESS-LOSS  ALERT     SPIKE
+Router       ONLINE    STABLE    1 ms     1.9 ms     1 ms     3 ms     3 ms     1.33 ms   0%      0%         NONE      NO
+GoogleDNS    ONLINE    STABLE    44 ms    44 ms      43 ms    46 ms    45 ms    0.6 ms    0%      0%         NONE      NO
+Cloudflare   ONLINE    STABLE    36 ms    36 ms      35 ms    38 ms    37 ms    0.8 ms    0%      0%         NONE      NO
+
+DNS 192.168.0.1 : OK 38 ms | Min 35 ms | Max 53 ms | P95 53 ms | Failed 0 of 10
+```
+
+## Features
+
+- **Plain-language diagnosis**, such as `Router OK, internet failing: likely your modem or ISP`
+- **Automatic router detection**, to separate home network faults from ISP faults
+- **Direct DNS checks** that bypass the Windows DNS cache
+- **Live statistics:** latency, jitter, packet loss, minimum, maximum and 95th percentile
+- **Sound alerts** with configurable thresholds
+- **HTML report** with charts that work offline, plus optional CSV and JSON exports
+- **Safe early exit:** Ctrl+C still saves the report
+
+## Requirements
+
+- Windows 10 or 11
+- Windows PowerShell 5.1 (included with Windows) or PowerShell 7+
+
+Administrator rights are not needed.
+
+## Quick start
+
+Download or clone this repository, open a terminal in its folder, and run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\PingMonitorRealtime.ps1
+```
+
+For PowerShell 7, use `pwsh` instead of `powershell`.
+
+Type a duration in minutes, or press Enter to use the default of 1 minute. If you do nothing, monitoring starts after 10 seconds.
+
+To skip the prompt:
+
+```powershell
+.\PingMonitorRealtime.ps1 -Minutes 30
+```
+
+For built-in help, run `Get-Help .\PingMonitorRealtime.ps1 -Detailed`.
+
+## Report
+
+When monitoring ends, the report opens in your browser.
+
+![Example HTML report](docs/report.png)
+
+Everything is saved in the `logs` folder:
+
+| File | Contents |
+|---|---|
+| `monitor_<date>_<time>.log` | Events and errors |
+| `report_<date>_<time>.html` | Diagnosis summary, statistics, charts and event timeline |
+| `export_<date>_<time>.csv` / `.json` | Every sample (off by default) |
+
+## What the diagnosis means
+
+| Diagnosis | Likely cause |
+|---|---|
+| Router not answering | Wi-Fi, cable or router |
+| Home network unstable | Weak Wi-Fi signal, cable or router load |
+| Router OK, internet failing | Modem or ISP |
+| Router OK, internet slow or unstable | Something beyond your router |
+| Internet OK, DNS failing or slow | Your DNS server, which is often the router |
+| One target failing, others OK | That service, not your connection |
+
+A target counts as down after two failed checks in a row. The diagnosis is a strong hint, not proof: some routers ignore pings, for example.
+
+## Configuration
+
+Edit the `CENTRAL CONFIGURATION` section at the top of the script.
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `Startup.DefaultMinutes` | 1 | Duration used when none is entered |
+| `Startup.AutoStartSeconds` | 10 | Countdown before starting automatically |
+| `MonitoringTargets` | Google DNS, Cloudflare | Hosts to ping |
+| `Monitoring.IncludeRouter` | `$true` | Also ping your router |
+| `Monitoring.RollingWindowSize` | 10 | Pings used for rolling average and jitter |
+| `Monitoring.LossWindowSize` | 30 | Pings used for recent packet loss |
+| `Dns.Enabled` | `$true` | Check DNS lookups |
+| `Dns.TestName` | `www.google.com` | Name to look up |
+| `AlertProfiles` | see script | Thresholds and beeps for each alert level |
+| `Html.AutoOpenReport` | `$true` | Open the report when finished |
+| `Export.EnableCsv` / `EnableJson` | `$false` | Save raw samples |
+
+## Privacy
+
+The script pings the configured targets and sends DNS lookups for the test name to your DNS server. It uploads nothing. Logs and reports stay on your computer; they include your router's local IP address, so check them before sharing.
+
+## Contributing
+
+Issues and pull requests are welcome. Please test changes in both Windows PowerShell 5.1 and PowerShell 7.
+
+## License
+
+[MIT](LICENSE). Charts use [Chart.js](https://www.chartjs.org), which is bundled in `assets` and also MIT licensed.
