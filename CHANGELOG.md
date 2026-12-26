@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.0 - 2026-12-27
+
+- New color dashboard with panels, a progress bar and graphs of recent pings
+- The display updates in place, without flicker, and adapts to the window width
+- New start screen and session summary
+- Soft sonar-style sound after each check, with a volume setting and an M key to mute
+- Simpler wording in the HTML report
+- Plain text display for terminals without color, or with `Display.Modern` set to `$false`
+
 ## 1.0.0 - 2026-12-27
 
 First public release.

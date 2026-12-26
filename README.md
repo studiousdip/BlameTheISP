@@ -7,24 +7,16 @@
 
 A real-time network monitor for Windows that tells you **where** a connection problem is: your router, your ISP, or DNS. It's a single PowerShell script with nothing to install.
 
-```text
-Diagnosis       : All OK
-
-TARGET       STATE     HEALTH    PING     ROLL-AVG   MIN      MAX      P95      ROLL-JIT  LOSS    SESS-LOSS  ALERT     SPIKE
-Router       ONLINE    STABLE    1 ms     1.9 ms     1 ms     3 ms     3 ms     1.33 ms   0%      0%         NONE      NO
-GoogleDNS    ONLINE    STABLE    44 ms    44 ms      43 ms    46 ms    45 ms    0.6 ms    0%      0%         NONE      NO
-Cloudflare   ONLINE    STABLE    36 ms    36 ms      35 ms    38 ms    37 ms    0.8 ms    0%      0%         NONE      NO
-
-DNS 192.168.0.1 : OK 38 ms | Min 35 ms | Max 53 ms | P95 53 ms | Failed 0 of 10
-```
+![Live dashboard in Windows Terminal](docs/dashboard.png)
 
 ## Features
 
 - **Plain-language diagnosis**, such as `Router OK, internet failing: likely your modem or ISP`
 - **Automatic router detection**, to separate home network faults from ISP faults
 - **Direct DNS checks** that bypass the Windows DNS cache
+- **Modern live dashboard** with status colors, a progress bar and a graph of recent pings
 - **Live statistics:** latency, jitter, packet loss, minimum, maximum and 95th percentile
-- **Sound alerts** with configurable thresholds
+- **Sonar-style sounds** that follow the diagnosis, plus alert beeps with configurable thresholds. Press M to mute the sonar sounds
 - **HTML report** with charts that work offline, plus optional CSV and JSON exports
 - **Safe early exit:** Ctrl+C still saves the report
 
@@ -33,7 +25,7 @@ DNS 192.168.0.1 : OK 38 ms | Min 35 ms | Max 53 ms | P95 53 ms | Failed 0 of 10
 - Windows 10 or 11
 - Windows PowerShell 5.1 (included with Windows) or PowerShell 7+
 
-Administrator rights are not needed.
+Administrator rights are not needed. [Windows Terminal](https://aka.ms/terminal) gives the best display. If the terminal can't show colors, the script uses a plain text display.
 
 ## Quick start
 
@@ -90,6 +82,9 @@ Edit the `CENTRAL CONFIGURATION` section at the top of the script.
 |---|---|---|
 | `Startup.DefaultMinutes` | 1 | Duration used when none is entered |
 | `Startup.AutoStartSeconds` | 10 | Countdown before starting automatically |
+| `Display.Modern` | `$true` | Use the color dashboard; `$false` shows plain text |
+| `Sound.Enabled` | `$true` | Play a soft sound after each check |
+| `Sound.Volume` | 35 | Loudness of those sounds, 0 to 100 |
 | `MonitoringTargets` | Google DNS, Cloudflare | Hosts to ping |
 | `Monitoring.IncludeRouter` | `$true` | Also ping your router |
 | `Monitoring.RollingWindowSize` | 10 | Pings used for rolling average and jitter |

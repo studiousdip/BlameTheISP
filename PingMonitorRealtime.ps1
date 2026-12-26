@@ -23,7 +23,7 @@
     Monitors for 30 minutes without asking.
 
 .NOTES
-    Version : 1.0.0
+    Version : 1.1.0
     License : MIT
 #>
 
@@ -46,6 +46,17 @@ $Config = @{
     Startup = @{
         DefaultMinutes   = 1
         AutoStartSeconds = 10
+    }
+
+    Display = @{
+        # $false uses the plain text display, for terminals that show odd symbols.
+        Modern = $true
+    }
+
+    Sound = @{
+        # A soft sonar-style sound after each check. Press M while running to mute.
+        Enabled = $true
+        Volume  = 35
     }
 
     MonitoringTargets = @(
@@ -118,13 +129,6 @@ $Config = @{
         EnableJson = $false
     }
 
-    AsciiGraph = @{
-        Width            = 52
-        Height           = 6
-        PaddingFraction  = 0.08
-        MinScaleSpanMs   = 1.0
-    }
-
 }
 
 # ============================================================
@@ -146,11 +150,800 @@ $dashboardRefresh =
 $speedWindowSize =
     $Config.Monitoring.SpeedWindowSize
 
+# ============================================================
+# SOUND
+# ============================================================
+# The sounds are generated here, so no audio files are needed.
+
+$soundOn = $Config.Sound.Enabled
+$sounds = @{}
+
+function New-Sound
+{
+    param(
+        [object[]]$Tones,
+        [int]$Volume
+    )
+
+    $rate = 22050
+    $count = $rate
+    $mix = New-Object 'double[]' $count
+
+    foreach ($tone in $Tones)
+    {
+        $first = [int]($tone.Start * $rate)
+
+        # Each tone fades out, and is silent after about seven decay times.
+        $last = [math]::Min($count, $first + [int]($tone.Decay * 7 * $rate))
+        $step = 2 * [math]::PI * $tone.Hz / $rate
+        $fade = [math]::Exp(-1 / ($tone.Decay * $rate))
+        $level = $tone.Level
+
+        for ($i = $first; $i -lt $last; $i++)
+        {
+            $age = $i - $first
+            $value = $level * [math]::Sin($step * $age)
+
+            # A short fade-in avoids a click.
+            if ($age -lt 130)
+            {
+                $value *= $age / 130
+            }
+
+            $mix[$i] += $value
+            $level *= $fade
+        }
+    }
+
+    $peak = 0.001
+
+    foreach ($value in $mix)
+    {
+        $size = [math]::Abs($value)
+
+        if ($size -gt $peak)
+        {
+            $peak = $size
+        }
+    }
+
+    $scale = 32767 * [math]::Max(0, [math]::Min(100, $Volume)) / 100 / $peak
+
+    $stream = New-Object System.IO.MemoryStream
+    $writer = New-Object System.IO.BinaryWriter($stream)
+    $ascii = [System.Text.Encoding]::ASCII
+
+    # WAV header: 16-bit mono.
+    $writer.Write($ascii.GetBytes("RIFF"))
+    $writer.Write([int](36 + $count * 2))
+    $writer.Write($ascii.GetBytes("WAVEfmt "))
+    $writer.Write([int]16)
+    $writer.Write([int16]1)
+    $writer.Write([int16]1)
+    $writer.Write([int]$rate)
+    $writer.Write([int]($rate * 2))
+    $writer.Write([int16]2)
+    $writer.Write([int16]16)
+    $writer.Write($ascii.GetBytes("data"))
+    $writer.Write([int]($count * 2))
+
+    # Fade the last moments to silence.
+    $tail = 1100
+
+    for ($i = 0; $i -lt $count; $i++)
+    {
+        $left = $count - 1 - $i
+        $value = $mix[$i] * $scale
+
+        if ($left -lt $tail)
+        {
+            $value *= $left / $tail
+        }
+
+        $writer.Write([int16]$value)
+    }
+
+    $writer.Flush()
+    $stream.Position = 0
+
+    $player = New-Object System.Media.SoundPlayer($stream)
+    $player.Load()
+
+    return $player
+}
+
+function Initialize-Sounds
+{
+    $volume = $Config.Sound.Volume
+
+    # All OK: a clear sonar ping with two echoes over a low note.
+    $script:sounds.OK = New-Sound -Volume $volume -Tones @(
+        @{ Hz = 1174.7; Start = 0.00; Decay = 0.14; Level = 0.60 }
+        @{ Hz = 2349.3; Start = 0.00; Decay = 0.05; Level = 0.10 }
+        @{ Hz = 1174.7; Start = 0.28; Decay = 0.12; Level = 0.20 }
+        @{ Hz = 1174.7; Start = 0.56; Decay = 0.09; Level = 0.07 }
+        @{ Hz = 146.8;  Start = 0.00; Decay = 0.14; Level = 0.25 }
+    )
+
+    # Warning: two close notes that sound tense together.
+    $script:sounds.WARN = New-Sound -Volume $volume -Tones @(
+        @{ Hz = 587.3; Start = 0.00; Decay = 0.14; Level = 0.45 }
+        @{ Hz = 622.3; Start = 0.00; Decay = 0.14; Level = 0.40 }
+        @{ Hz = 587.3; Start = 0.30; Decay = 0.10; Level = 0.18 }
+        @{ Hz = 196.0; Start = 0.00; Decay = 0.14; Level = 0.35 }
+    )
+
+    # Failure: a low double pulse.
+    $script:sounds.BAD = New-Sound -Volume $volume -Tones @(
+        @{ Hz = 220.0; Start = 0.00; Decay = 0.12; Level = 0.55 }
+        @{ Hz = 233.1; Start = 0.00; Decay = 0.12; Level = 0.50 }
+        @{ Hz = 440.0; Start = 0.00; Decay = 0.06; Level = 0.20 }
+        @{ Hz = 220.0; Start = 0.32; Decay = 0.09; Level = 0.45 }
+        @{ Hz = 233.1; Start = 0.32; Decay = 0.09; Level = 0.40 }
+    )
+}
+
+function Play-CheckSound
+{
+    if (-not $soundOn)
+    {
+        return
+    }
+
+    $player = $sounds[$global:diagnosis.Level]
+
+    if ($null -eq $player)
+    {
+        return
+    }
+
+    try
+    {
+        # Plays in the background, so it never delays the checks.
+        $player.Play()
+    }
+    catch
+    {
+        # No sound device: continue silently.
+        $script:soundOn = $false
+    }
+}
+
+# ============================================================
+# MODERN DISPLAY : THEME
+# ============================================================
+# Symbols are built from character codes because Windows PowerShell 5.1
+# misreads non-ASCII text in scripts saved without a BOM.
+
+$appVersion = "1.1.0"
+$esc = [char]27
+
+# Falls back to the classic display when the terminal has no ANSI support, or when
+# PowerShell 7 is set to plain text (e.g. NO_COLOR), which removes ANSI codes.
+$modernUi =
+    $Config.Display.Modern -and
+    $Host.UI.SupportsVirtualTerminal -and
+    -not [Console]::IsOutputRedirected -and
+    "$($PSStyle.OutputRendering)" -ne "PlainText"
+
+$theme = @{
+    Accent  = "${esc}[38;2;0;229;255m"
+    Good    = "${esc}[38;2;0;230;130m"
+    Warn    = "${esc}[38;2;255;209;102m"
+    Orange  = "${esc}[38;2;255;140;66m"
+    Bad     = "${esc}[38;2;255;77;109m"
+    Purple  = "${esc}[38;2;199;125;255m"
+    Text    = "${esc}[38;2;225;228;235m"
+    Dim     = "${esc}[38;2;125;133;150m"
+    Line    = "${esc}[38;2;62;70;90m"
+    Title   = "${esc}[1;38;2;0;229;255m"
+    Reset   = "${esc}[0m"
+}
+
+$glyph = @{
+    Dot      = [string][char]0x25CF
+    Bar      = [string][char]0x2501
+    Across   = [string][char]0x2500
+    Down     = [string][char]0x2502
+    TopLeft  = [string][char]0x250C
+    TopRight = [string][char]0x2510
+    LowLeft  = [string][char]0x2514
+    LowRight = [string][char]0x2518
+    Ellipsis = [string][char]0x2026
+    Middle   = [string][char]0x00B7
+    Failed   = [string][char]0x00D7
+}
+
+# Eight bar heights, lowest to highest.
+$sparkLevels = @(0x2581..0x2588 | ForEach-Object { [string][char]$_ })
+
+# ============================================================
+# MODERN DISPLAY : BUILDING BLOCKS
+# ============================================================
+
+function New-Segment
+{
+    param(
+        [string]$Text,
+        [string]$Color = "Text",
+        [int]$Width = 0
+    )
+
+    if ($Width -gt 0)
+    {
+        if ($Text.Length -ge $Width)
+        {
+            $Text = $Text.Substring(0, [math]::Max(0, $Width - 2)) + $glyph.Ellipsis
+        }
+
+        $Text = $Text.PadRight($Width)
+    }
+
+    return @{ Text = $Text; Color = $Color }
+}
+
+# Joins colored segments into one line of exactly $Width visible characters.
+function Join-Segments
+{
+    param(
+        [object[]]$Segments,
+        [int]$Width
+    )
+
+    $line = New-Object System.Text.StringBuilder
+    $used = 0
+
+    foreach ($segment in $Segments)
+    {
+        $room = $Width - $used
+        $text = $segment.Text
+
+        if ($room -le 0)
+        {
+            break
+        }
+
+        if ($text.Length -gt $room)
+        {
+            $text = $text.Substring(0, $room - 1) + $glyph.Ellipsis
+        }
+
+        $null = $line.Append($theme[$segment.Color]).Append($text).Append($theme.Reset)
+        $used += $text.Length
+    }
+
+    return $line.Append(" " * ($Width - $used)).ToString()
+}
+
+# Rows must already be $Width - 4 visible characters wide.
+function Get-Panel
+{
+    param(
+        [string]$Title,
+        [string[]]$Rows,
+        [int]$Width
+    )
+
+    $edge = $theme.Line
+    $reset = $theme.Reset
+    $rule = $glyph.Across * ($Width - $Title.Length - 5)
+
+    "$edge$($glyph.TopLeft)$($glyph.Across) $reset$($theme.Title)$Title$reset $edge$rule$($glyph.TopRight)$reset"
+
+    foreach ($row in $Rows)
+    {
+        "$edge$($glyph.Down)$reset $row $edge$($glyph.Down)$reset"
+    }
+
+    "$edge$($glyph.LowLeft)$($glyph.Across * ($Width - 2))$($glyph.LowRight)$reset"
+}
+
+function Get-ProgressSegments
+{
+    param(
+        [double]$Percent,
+        [int]$Width,
+        [string]$Color = "Accent"
+    )
+
+    $Percent = [math]::Max(0, [math]::Min(100, $Percent))
+    $filled = [int][math]::Round($Width * $Percent / 100)
+
+    New-Segment ($glyph.Bar * $filled) $Color
+    New-Segment ($glyph.Bar * ($Width - $filled)) "Line"
+}
+
+# One bar per recent ping; a red cross marks a lost ping.
+function Get-SparklineSegments
+{
+    param(
+        [System.Collections.Generic.List[object]]$History,
+        [int]$Width,
+        [string]$Color
+    )
+
+    $count = [math]::Min($Width, $History.Count)
+
+    if ($count -eq 0)
+    {
+        return
+    }
+
+    $recent = $History.GetRange($History.Count - $count, $count)
+    $replies = @($recent | Where-Object { $null -ne $_ })
+
+    $low = 0
+    $span = 1
+
+    if ($replies.Count -gt 0)
+    {
+        $range = $replies | Measure-Object -Minimum -Maximum
+        $low = $range.Minimum
+
+        # At least 10 ms tall, so normal 1-2 ms changes look calm.
+        $span = [math]::Max(10, $range.Maximum - $range.Minimum)
+    }
+
+    foreach ($value in $recent)
+    {
+        if ($null -eq $value)
+        {
+            New-Segment $glyph.Failed "Bad"
+        }
+        else
+        {
+            New-Segment $sparkLevels[1 + [int][math]::Floor(($value - $low) / $span * 6)] $Color
+        }
+    }
+}
+
+function Get-HealthColor
+{
+    param([string]$Health)
+
+    switch ($Health)
+    {
+        "STABLE"   { "Good" }
+        "OK"       { "Good" }
+        "WARNING"  { "Warn" }
+        "SLOW"     { "Warn" }
+        "UNSTABLE" { "Orange" }
+        "CRITICAL" { "Bad" }
+        "FAILED"   { "Bad" }
+        "SPIKE"    { "Purple" }
+        default    { "Dim" }
+    }
+}
+
+function Get-EventColor
+{
+    param([string]$Message)
+
+    switch -Regex ($Message)
+    {
+        "CRITICAL|TIMEOUT|FAILED|failing|not answering" { return "Bad" }
+        "UNSTABLE"         { return "Orange" }
+        "WARNING|slow"     { return "Warn" }
+        "SPIKE"            { return "Purple" }
+        "RECOVERED|All OK" { return "Good" }
+    }
+
+    return "Text"
+}
+
+function Get-DisplayWidth
+{
+    return [math]::Max(60, [math]::Min(130, [Console]::WindowWidth - 1))
+}
+
+# ============================================================
+# MODERN DISPLAY : START SCREEN
+# ============================================================
+
+function Show-StartScreen
+{
+    if (-not $modernUi)
+    {
+        Write-Host ""
+        Write-Host "============================================================" -ForegroundColor Cyan
+        Write-Host "            NETWORK MONITOR INITIALIZATION" -ForegroundColor Cyan
+        Write-Host "============================================================" -ForegroundColor Cyan
+        Write-Host ""
+        return
+    }
+
+    $width = [math]::Min(76, (Get-DisplayWidth))
+
+    $targets = ($monitoringTargets | ForEach-Object { $_.Name }) -join ", "
+
+    $rows = @(
+        Join-Segments @(New-Segment "Shows whether a problem is your router, ISP or DNS.") ($width - 4)
+        Join-Segments @(New-Segment "") ($width - 4)
+        Join-Segments @((New-Segment "Targets   " "Dim"), (New-Segment $targets)) ($width - 4)
+        Join-Segments @((New-Segment "Reports   " "Dim"), (New-Segment "Saved in the logs folder")) ($width - 4)
+    )
+
     Write-Host ""
-    Write-Host "============================================================" -ForegroundColor Cyan
-    Write-Host "            NETWORK MONITOR INITIALIZATION" -ForegroundColor Cyan
-    Write-Host "============================================================" -ForegroundColor Cyan
+    Get-Panel "NETWORK MONITOR $appVersion" $rows $width | ForEach-Object { Write-Host $_ }
     Write-Host ""
+}
+
+# ============================================================
+# MODERN DISPLAY : TARGET TABLE
+# ============================================================
+
+function Get-TargetTableRows
+{
+    param([int]$Width)
+
+    # Columns with the highest Drop number go first when the window is narrow.
+    $columns = @(
+        @{ Title = "TARGET";  Width = 14; Drop = 0 }
+        @{ Title = "PING";    Width = 10; Drop = 0 }
+        @{ Title = "AVG";     Width = 10; Drop = 2 }
+        @{ Title = "MIN";     Width = 8;  Drop = 5 }
+        @{ Title = "MAX";     Width = 9;  Drop = 4 }
+        @{ Title = "P95";     Width = 9;  Drop = 3 }
+        @{ Title = "JITTER";  Width = 10; Drop = 2 }
+        @{ Title = "LOSS";    Width = 8;  Drop = 1 }
+        @{ Title = "SESSION"; Width = 9;  Drop = 6 }
+        @{ Title = "HEALTH";  Width = 10; Drop = 0 }
+    )
+
+    $trendMinimum = 10
+
+    while ($true)
+    {
+        $used = 2 + ($columns | ForEach-Object { $_.Width } | Measure-Object -Sum).Sum
+        $highest = ($columns | ForEach-Object { $_.Drop } | Measure-Object -Maximum).Maximum
+
+        if ($used + $trendMinimum -le $Width -or $highest -eq 0)
+        {
+            break
+        }
+
+        $columns = @($columns | Where-Object { $_.Drop -ne $highest })
+    }
+
+    $trendWidth = [math]::Max(0, $Width - $used)
+
+    $header = @(New-Segment "  " "Dim")
+    $header += $columns | ForEach-Object { New-Segment $_.Title "Dim" $_.Width }
+    $header += New-Segment "RECENT PINGS" "Dim"
+
+    Join-Segments $header $Width
+
+    foreach ($target in $monitoringTargets)
+    {
+        $stats = $global:targetStats[$target.Name]
+
+        $health = $stats.HealthStatus
+
+        if ($health -eq "STABLE" -and $stats.SpikeDetected -eq "YES")
+        {
+            $health = "SPIKE"
+        }
+
+        $healthColor = Get-HealthColor $health
+
+        $values = @{
+            TARGET  = $target.Name
+            PING    = $stats.CurrentPing
+            AVG     = $stats.AveragePing
+            MIN     = Format-Ms (Get-Percentile $stats.SortedPings 0)
+            MAX     = Format-Ms (Get-Percentile $stats.SortedPings 100)
+            P95     = Format-Ms (Get-Percentile $stats.SortedPings 95)
+            JITTER  = $stats.Jitter
+            LOSS    = $stats.PacketLoss
+            SESSION = $stats.SessionLoss
+            HEALTH  = $health
+        }
+
+        $segments = @(New-Segment "$($glyph.Dot) " $healthColor)
+
+        foreach ($column in $columns)
+        {
+            $cellColor = switch ($column.Title)
+            {
+                "TARGET" { "Text" }
+                "PING"   { $healthColor }
+                "HEALTH" { $healthColor }
+                default  { "Dim" }
+            }
+
+            if ($column.Title -in @("LOSS", "SESSION") -and $values[$column.Title] -ne "0%")
+            {
+                $cellColor = "Warn"
+            }
+
+            $segments += New-Segment $values[$column.Title] $cellColor $column.Width
+        }
+
+        $segments += @(Get-SparklineSegments $stats.PingHistory $trendWidth $healthColor)
+
+        Join-Segments $segments $Width
+    }
+
+    $dns = $global:dnsStats
+
+    if ($dns.Server)
+    {
+        $checks = $dns.SuccessCount + $dns.FailCount
+        $failed = "0%"
+
+        if ($checks -gt 0)
+        {
+            $failed = "$([math]::Round($dns.FailCount / $checks * 100, 2))%"
+        }
+
+        $dnsColor = Get-HealthColor $dns.Status
+
+        $values = @{
+            TARGET  = "DNS lookup"
+            PING    = Format-Ms $dns.CurrentMs
+            AVG     = ""
+            MIN     = Format-Ms (Get-Percentile $dns.SortedMs 0)
+            MAX     = Format-Ms (Get-Percentile $dns.SortedMs 100)
+            P95     = Format-Ms (Get-Percentile $dns.SortedMs 95)
+            JITTER  = ""
+            LOSS    = ""
+            SESSION = $failed
+            HEALTH  = $dns.Status
+        }
+
+        $segments = @(New-Segment "$($glyph.Dot) " $dnsColor)
+
+        foreach ($column in $columns)
+        {
+            $cellColor = switch ($column.Title)
+            {
+                "TARGET" { "Text" }
+                "PING"   { $dnsColor }
+                "HEALTH" { $dnsColor }
+                default  { "Dim" }
+            }
+
+            $segments += New-Segment $values[$column.Title] $cellColor $column.Width
+        }
+
+        $segments += New-Segment "via $($dns.Server)" "Dim"
+
+        Join-Segments $segments $Width
+    }
+}
+
+# ============================================================
+# MODERN DISPLAY : LIVE DASHBOARD
+# ============================================================
+
+function Get-DashboardLines
+{
+    param(
+        [datetime]$StartTime,
+        [int]$Width,
+        [int]$Height
+    )
+
+    $inner = $Width - 4
+    $now = Get-Date
+    $endTime = $StartTime.AddSeconds($durationSeconds)
+    $remaining = $endTime - $now
+
+    if ($remaining -lt [timespan]::Zero)
+    {
+        $remaining = [timespan]::Zero
+    }
+
+    # Total hours, so runs longer than a day still read correctly.
+    $remainingText = "{0:00}:{1:00}:{2:00} left" -f [math]::Floor($remaining.TotalHours), $remaining.Minutes, $remaining.Seconds
+    $percent = [math]::Min(100, ($now - $StartTime).TotalSeconds / $durationSeconds * 100)
+
+    $title = " NETWORK MONITOR"
+    $version = "  $appVersion"
+    $gap = [math]::Max(1, $Width - $title.Length - $version.Length - $remainingText.Length - 1)
+
+    $times = "  {0,3:0}%   {1:HH:mm:ss} {2} {3:HH:mm:ss} " -f $percent, $StartTime, $glyph.Across, $endTime
+
+    $lines = @(
+        Join-Segments @(
+            New-Segment $title "Title"
+            New-Segment ($version + (" " * $gap)) "Dim"
+            New-Segment $remainingText "Text"
+        ) $Width
+
+        Join-Segments @(
+            New-Segment " "
+            Get-ProgressSegments $percent ($Width - $times.Length - 1)
+            New-Segment $times "Dim"
+        ) $Width
+
+        ""
+    )
+
+    $diagnosisColor = switch ($global:diagnosis.Level)
+    {
+        "OK"    { "Good" }
+        "WARN"  { "Warn" }
+        "BAD"   { "Bad" }
+        default { "Dim" }
+    }
+
+    $lines += Get-Panel "DIAGNOSIS" @(
+        Join-Segments @(
+            New-Segment "$($glyph.Dot) " $diagnosisColor
+            New-Segment $global:diagnosis.Text $diagnosisColor
+        ) $inner
+    ) $Width
+
+    $lines += Get-Panel "TARGETS" @(Get-TargetTableRows $inner) $Width
+
+    # Events use the height that is left: two borders and one footer line.
+    $eventRoom = [math]::Min($maxEventHistory, $Height - $lines.Count - 3)
+
+    if ($eventRoom -gt 0)
+    {
+        $recentEvents = @($global:eventHistory | Select-Object -Last $eventRoom)
+
+        $eventRows = @(
+            for ($i = 0; $i -lt $eventRoom; $i++)
+            {
+                if ($i -lt $recentEvents.Count)
+                {
+                    $time, $message = $recentEvents[$i].TrimStart("[") -split "\] ", 2
+
+                    Join-Segments @(
+                        New-Segment "$time  " "Dim"
+                        New-Segment $message (Get-EventColor $message)
+                    ) $inner
+                }
+                else
+                {
+                    " " * $inner
+                }
+            }
+        )
+
+        $lines += Get-Panel "EVENTS" $eventRows $Width
+    }
+
+    $footer = @()
+
+    if ($ctrlCHandled)
+    {
+        $footer += New-Segment " Ctrl+C" "Accent"
+        $footer += New-Segment " stop and save report  $($glyph.Middle) " "Dim"
+
+        if ($sounds.Count -gt 0)
+        {
+            $soundText = " mute sound"
+
+            if (-not $soundOn)
+            {
+                $soundText = " sound is off, turn on"
+            }
+
+            $footer += New-Segment " M" "Accent"
+            $footer += New-Segment "$soundText  $($glyph.Middle) " "Dim"
+        }
+    }
+
+    $footer += New-Segment " Log: $(Split-Path -Leaf $global:logFilePath)" "Dim"
+
+    $lines += Join-Segments $footer $Width
+
+    return @($lines | Select-Object -First ([math]::Max(1, $Height)))
+}
+
+function Render-ModernDashboard
+{
+    param([datetime]$StartTime)
+
+    $lines =
+        Get-DashboardLines `
+            -StartTime $StartTime `
+            -Width (Get-DisplayWidth) `
+            -Height ([Console]::WindowHeight - 1)
+
+    # Redraw over the previous frame instead of clearing it, so nothing flickers.
+    $frame = ($lines | ForEach-Object { "$_${esc}[K" }) -join "`r`n"
+
+    Write-Host "${esc}[H$frame${esc}[J" -NoNewline
+}
+
+# ============================================================
+# MODERN DISPLAY : FINAL SUMMARY
+# ============================================================
+
+function Render-ModernSummary
+{
+    param([int]$Width = (Get-DisplayWidth))
+
+    $Width = [math]::Min(110, $Width)
+    $inner = $Width - 4
+
+    $titles = @("TARGET", "UPTIME", "MIN", "MAX", "P95", "SESSION LOSS", "DOWNTIME", "SCORE")
+    $widths = @(16, 10, 10, 10, 10, 14, 12, 10)
+
+    $header = @(New-Segment "  " "Dim")
+
+    for ($i = 0; $i -lt $titles.Count; $i++)
+    {
+        $header += New-Segment $titles[$i] "Dim" $widths[$i]
+    }
+
+    $rows = @(Join-Segments $header $inner)
+
+    foreach ($target in $monitoringTargets)
+    {
+        $stats = $global:targetStats[$target.Name]
+        $total = $stats.SuccessCount + $stats.TimeoutCount
+        $uptime = "-"
+
+        if ($total -gt 0)
+        {
+            $uptime = "$([math]::Round($stats.SuccessCount / $total * 100, 2))%"
+        }
+
+        $statusColor = "Good"
+
+        if ($stats.TimeoutCount -gt 0)
+        {
+            $statusColor = "Warn"
+        }
+
+        if ($total -eq 0 -or $stats.SuccessCount -eq 0)
+        {
+            $statusColor = "Bad"
+        }
+
+        $rows += Join-Segments @(
+            New-Segment "$($glyph.Dot) " $statusColor
+            New-Segment $target.Name "Text" $widths[0]
+            New-Segment $uptime $statusColor $widths[1]
+            New-Segment (Format-Ms (Get-Percentile $stats.SortedPings 0)) "Dim" $widths[2]
+            New-Segment (Format-Ms (Get-Percentile $stats.SortedPings 100)) "Dim" $widths[3]
+            New-Segment (Format-Ms (Get-Percentile $stats.SortedPings 95)) "Dim" $widths[4]
+            New-Segment $stats.SessionLoss "Dim" $widths[5]
+            New-Segment "$($stats.TotalDowntimeSec) sec" "Dim" $widths[6]
+            New-Segment "$($stats.RankingScore)" "Text" $widths[7]
+        ) $inner
+    }
+
+    if ($global:dnsStats.Server)
+    {
+        $rows += " " * $inner
+        $rows += Join-Segments @(New-Segment (Get-DnsSummaryText) "Dim") $inner
+    }
+
+    $diagnosisRows = @(
+        foreach ($item in Get-DiagnosisSummary)
+        {
+            $itemColor = "Warn"
+
+            if ($item.Diagnosis -eq "All OK")
+            {
+                $itemColor = "Good"
+            }
+
+            Join-Segments @(
+                Get-ProgressSegments $item.Percent 20 $itemColor
+                New-Segment ("  {0,5}%  " -f $item.Percent) "Text"
+                New-Segment $item.Diagnosis $itemColor
+            ) $inner
+        }
+    )
+
+    if ($diagnosisRows.Count -eq 0)
+    {
+        $diagnosisRows = @(Join-Segments @(New-Segment "Not enough data" "Dim") $inner)
+    }
+
+    Write-Host ""
+    Get-Panel "SESSION SUMMARY" $rows $Width | ForEach-Object { Write-Host $_ }
+    Get-Panel "DIAGNOSIS" $diagnosisRows $Width | ForEach-Object { Write-Host $_ }
+}
+
+Show-StartScreen
 
 # ============================================================
 # FUNCTION : READ DURATION
@@ -1651,153 +2444,6 @@ function Get-SafeChartElementId
 }
 
 # ============================================================
-# FUNCTION : ASCII TIME-SERIES GRAPH (TERMINAL)
-# ============================================================
-
-function Format-AsciiTimeSeriesGraph
-{
-    param(
-        [string]$Title,
-        [array]$Values,
-        [int]$Width = 52,
-        [int]$Height = 6,
-        [double]$PaddingFraction = 0.08,
-        [double]$MinScaleSpanMs = 1.0
-    )
-
-    if ($null -eq $Values -or $Values.Count -lt 2)
-    {
-        return @(
-            "$Title  (not enough samples)",
-            ""
-        )
-    }
-
-    $numeric = @()
-
-    foreach ($v in $Values)
-    {
-        if ($null -ne $v)
-        {
-            $numeric += [double]$v
-        }
-    }
-
-    if ($numeric.Count -lt 2)
-    {
-        return @(
-            "$Title  (waiting for samples...)",
-            ""
-        )
-    }
-
-    $take = [math]::Min(
-        $Width,
-        $numeric.Count
-    )
-
-    $arr = @(
-        $numeric |
-        Select-Object -Last $take
-    )
-
-    $dataMin = (
-        $arr |
-        Measure-Object -Minimum
-    ).Minimum
-
-    $dataMax = (
-        $arr |
-        Measure-Object -Maximum
-    ).Maximum
-
-    $rawSpan = $dataMax - $dataMin
-
-    $span = [math]::Max(
-        $rawSpan,
-        $MinScaleSpanMs
-    )
-
-    $padAmount = $span * $PaddingFraction
-
-    $scaleMin = $dataMin - $padAmount
-    $scaleMax = $dataMax + $padAmount
-
-    if ($scaleMax -le $scaleMin)
-    {
-        $scaleMax = $scaleMin + $MinScaleSpanMs
-    }
-
-    $grid = New-Object 'object[,]' $Height, $take
-
-    for ($r = 0; $r -lt $Height; $r++)
-    {
-        for ($c = 0; $c -lt $take; $c++)
-        {
-            $grid[$r, $c] = ' '
-        }
-    }
-
-    for ($c = 0; $c -lt $take; $c++)
-    {
-        $t =
-            ($arr[$c] - $scaleMin) /
-            ($scaleMax - $scaleMin)
-
-        $t = [math]::Max(0.0, [math]::Min(1.0, $t))
-
-        $row = [int][math]::Round(
-            (1.0 - $t) * [math]::Max(0, $Height - 1)
-        )
-
-        $grid[$row, $c] = '*'
-    }
-
-    $lines = @()
-
-    $lines += $Title
-
-    $caption =
-        "  data {0:n1}-{1:n1} ms   (last {2} samples)" -f `
-        $dataMin,
-        $dataMax,
-        $take
-
-    if (
-        ($scaleMax - $scaleMin) -gt ($dataMax - $dataMin) + 0.0001 -or
-        $rawSpan -lt $MinScaleSpanMs
-    )
-    {
-        $caption +=
-            "   vertical scale {0:n1}-{1:n1} ms" -f `
-            $scaleMin,
-            $scaleMax
-    }
-
-    $lines += $caption
-
-    for ($r = 0; $r -lt $Height; $r++)
-    {
-        $rowChars = New-Object System.Collections.Generic.List[string]
-
-        $rowChars.Add('|') | Out-Null
-
-        for ($c = 0; $c -lt $take; $c++)
-        {
-            $rowChars.Add(
-                [string]($grid[$r, $c])
-            ) | Out-Null
-        }
-
-        $lines += [string]::Join('', $rowChars)
-    }
-
-    $lines += ('+' + ('-' * $take))
-
-    return $lines
-}
-
-# ============================================================
 # FUNCTION : RENDER DASHBOARD (HEADER)
 # ============================================================
 
@@ -1830,6 +2476,11 @@ function Render-DashboardHeader
     if ($ctrlCHandled)
     {
         Write-Host "Stop Early      : Press Ctrl+C (the report is still saved)"
+
+        if ($sounds.Count -gt 0)
+        {
+            Write-Host "Sound           : Press M to turn on or off"
+        }
     }
 
     $diagnosisColor = switch ($global:diagnosis.Level)
@@ -1948,51 +2599,6 @@ function Render-DashboardTargetsTable
 }
 
 # ============================================================
-# FUNCTION : RENDER DASHBOARD (ASCII PING GRAPHS)
-# ============================================================
-
-function Render-DashboardAsciiPingGraphs
-{
-    Write-Host ""
-    Write-Host "Ping (ms) - ASCII" -ForegroundColor Cyan
-    Write-Host "--------------------------------------------------------------------------------------------------------------------------------"
-
-    $gWidth = $Config.AsciiGraph.Width
-    $gHeight = $Config.AsciiGraph.Height
-    $gPad = $Config.AsciiGraph.PaddingFraction
-    $gMinSpan = $Config.AsciiGraph.MinScaleSpanMs
-
-    foreach ($target in $monitoringTargets)
-    {
-        $stats = $global:targetStats[$target.Name]
-
-        $pingSeries = @(
-            $stats.PingHistory |
-            Where-Object { $null -ne $_ } |
-            Select-Object -Last $gWidth
-        )
-
-        $graphLines =
-            Format-AsciiTimeSeriesGraph `
-                -Title ("  {0} ({1})" -f $target.Name, $target.Host) `
-                -Values $pingSeries `
-                -Width $gWidth `
-                -Height $gHeight `
-                -PaddingFraction $gPad `
-                -MinScaleSpanMs $gMinSpan
-
-        foreach ($gLine in $graphLines)
-        {
-            Write-Host $gLine
-        }
-
-        Write-Host ""
-    }
-
-    Write-Host "--------------------------------------------------------------------------------------------------------------------------------"
-}
-
-# ============================================================
 # FUNCTION : RENDER DASHBOARD
 # ============================================================
 
@@ -2000,13 +2606,17 @@ function Render-Dashboard
 {
     param([datetime]$StartTime)
 
+    if ($modernUi)
+    {
+        Render-ModernDashboard -StartTime $StartTime
+        return
+    }
+
     Clear-Host
 
     Render-DashboardHeader -StartTime $StartTime
 
     Render-DashboardTargetsTable
-
-    # Render-DashboardAsciiPingGraphs
 
     Render-Events
 }
@@ -2535,14 +3145,14 @@ function createTargetChart(canvasId, labels, pingData, jitterData, lossData)
         $chartScriptSrc = $chartBundleFileName
 
         $chartLoadBlurb =
-            "Chart.js $chartEngineVersion is bundled as <code>$chartBundleFileName</code> beside this report (works offline)."
+            ""
     }
     else
     {
         $chartScriptSrc = $chartCdn
 
         $chartLoadBlurb =
-            "Charts load <a href='$chartCdn' style='color:#00e5ff'>Chart.js $chartEngineVersion</a> from jsDelivr (needs network). For portable HTML, add the UMD file at <code>$($Config.Html.ChartJsBundleRelativePath)</code> under the monitor script folder."
+            "The charts need an internet connection, because <code>$($Config.Html.ChartJsBundleRelativePath)</code> was not found."
     }
 
     $html = @"
@@ -2721,7 +3331,7 @@ tr:hover
 </div>
 
 <div class='section'>
-    <h2>Time series (Chart.js)</h2>
+    <h2>Ping History</h2>
 
     <p class='chart-note'>
         Ping and jitter use the left axis (milliseconds). Packet loss over the last $($Config.Monitoring.LossWindowSize) pings uses the right axis (percent).
@@ -2861,6 +3471,19 @@ if ($Config.Monitoring.IncludeRouter -or $Config.Dns.Enabled)
 
 $dnsTimer = $null
 
+if ($soundOn)
+{
+    try
+    {
+        Initialize-Sounds
+    }
+    catch
+    {
+        $soundOn = $false
+        Write-ErrorLog -Context "Sound Setup" -Exception $_
+    }
+}
+
 Initialize-Targets
 
 # Read Ctrl+C as a key press, so stopping early still saves the report.
@@ -2887,6 +3510,11 @@ function Test-StopKey
         {
             return $true
         }
+
+        if ($key.Key -eq 'M')
+        {
+            $script:soundOn = -not $script:soundOn
+        }
     }
 
     return $false
@@ -2900,6 +3528,12 @@ $startTime = Get-Date
 
 try
 {
+
+if ($modernUi)
+{
+    # Use a separate screen and hide the cursor; both are undone in the finally block.
+    Write-Host "${esc}[?1049h${esc}[?25l" -NoNewline
+}
 
 while (-not $stopRequested -and ((Get-Date) - $startTime).TotalSeconds -lt $durationSeconds)
 {
@@ -3026,6 +3660,8 @@ while (-not $stopRequested -and ((Get-Date) - $startTime).TotalSeconds -lt $dura
 
     Update-Diagnosis
 
+    Play-CheckSound
+
     try
     {
         Render-Dashboard -StartTime $startTime
@@ -3052,6 +3688,11 @@ while (-not $stopRequested -and ((Get-Date) - $startTime).TotalSeconds -lt $dura
 }
 finally
 {
+    if ($modernUi)
+    {
+        Write-Host "${esc}[?25h${esc}[?1049l" -NoNewline
+    }
+
     if ($ctrlCHandled)
     {
         [Console]::TreatControlCAsInput = $false
@@ -3101,9 +3742,16 @@ Write-Log "Monitoring session completed."
 
 Calculate-Rankings
 
-Render-Analytics
+if ($modernUi)
+{
+    Render-ModernSummary
+}
+else
+{
+    Render-Analytics
 
-Render-Rankings
+    Render-Rankings
+}
 
 $sessionEnd = Get-Date
 
