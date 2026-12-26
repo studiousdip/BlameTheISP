@@ -1,0 +1,13 @@
+# Changelog
+
+## 1.0.0 - 2026-12-27
+
+First public release.
+
+- Live dashboard for your router, internet targets and DNS
+- Plain-language diagnosis of where a problem is likely to be
+- Latency, jitter, packet loss, minimum, maximum and 95th percentile
+- Sound alerts with configurable thresholds
+- HTML report with offline charts, and optional CSV and JSON exports
+- Automatic start after a countdown, or `-Minutes` to skip the prompt
+- Support for Windows PowerShell 5.1 and PowerShell 7+
