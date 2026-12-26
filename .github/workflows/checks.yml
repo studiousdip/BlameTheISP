@@ -18,7 +18,7 @@ jobs:
         shell: powershell
         run: &syntax |
           $errors = $null
-          $path = Resolve-Path .\PingMonitorRealtime.ps1
+          $path = Resolve-Path .\BlameTheISP.ps1
           $null = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$errors)
           if ($errors) { $errors; exit 1 }
           "No syntax errors in PowerShell $($PSVersionTable.PSVersion)"
@@ -33,6 +33,6 @@ jobs:
           if (-not (Get-Module PSScriptAnalyzer -ListAvailable)) {
             Install-Module PSScriptAnalyzer -Scope CurrentUser -Force
           }
-          $issues = Invoke-ScriptAnalyzer -Path .\PingMonitorRealtime.ps1 -Severity Error
+          $issues = Invoke-ScriptAnalyzer -Path .\BlameTheISP.ps1 -Severity Error
           if ($issues) { $issues | Format-Table -AutoSize; exit 1 }
           "No errors found"

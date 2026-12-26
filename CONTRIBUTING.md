@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping to improve PowerShell-NetworkLog.
+Thanks for helping to improve BlameTheISP.
 
 - **Bugs and ideas:** open an issue. For bugs, include your PowerShell version and any error text.
 - **Code changes:** open a pull request that covers one change and says why it is needed.

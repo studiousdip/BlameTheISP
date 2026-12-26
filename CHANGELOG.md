@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.0 - 2026-12-27
+
+- New name: **BlameTheISP**, formerly PowerShell-NetworkLog
+- The script is now `BlameTheISP.ps1` instead of `PingMonitorRealtime.ps1`. Update any shortcuts or scheduled tasks
+
 ## 1.2.0 - 2026-12-27
 
 - Real internet speed test for download and upload, before monitoring and with the S key

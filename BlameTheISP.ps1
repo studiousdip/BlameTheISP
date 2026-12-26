@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Real-time network monitor that shows where a connection problem is.
+    BlameTheISP: finds out if a connection problem is your router, your ISP or DNS.
 
 .DESCRIPTION
     Tests your internet speed, pings your router and internet targets, checks DNS, and
@@ -13,17 +13,17 @@
     How long to monitor, in whole minutes. Skips the start-up prompt.
 
 .EXAMPLE
-    .\PingMonitorRealtime.ps1
+    .\BlameTheISP.ps1
 
     Asks for a duration, and starts with the default if nothing is entered.
 
 .EXAMPLE
-    .\PingMonitorRealtime.ps1 -Minutes 30
+    .\BlameTheISP.ps1 -Minutes 30
 
     Monitors for 30 minutes without asking.
 
 .NOTES
-    Version : 1.2.0
+    Version : 1.3.0
     License : MIT
 #>
 
@@ -714,7 +714,7 @@ function Play-CheckSound
 # Symbols are built from character codes because Windows PowerShell 5.1
 # misreads non-ASCII text in scripts saved without a BOM.
 
-$appVersion = "1.2.0"
+$appVersion = "1.3.0"
 $esc = [char]27
 
 # Falls back to the classic display when the terminal has no ANSI support, or when
@@ -753,7 +753,7 @@ $glyph = @{
     Failed   = [string][char]0x00D7
 }
 
-# Eight bar heights, lowest to highest.
+# Eight bar heights, lowest to highest. The graph leaves out the tallest, so rows never touch.
 $sparkLevels = @(0x2581..0x2588 | ForEach-Object { [string][char]$_ })
 
 # ============================================================
@@ -891,7 +891,7 @@ function Get-SparklineSegments
         }
         else
         {
-            New-Segment $sparkLevels[1 + [int][math]::Floor(($value - $low) / $span * 6)] $Color
+            New-Segment $sparkLevels[1 + [int][math]::Floor(($value - $low) / $span * 5)] $Color
         }
     }
 }
@@ -945,7 +945,7 @@ function Show-StartScreen
     {
         Write-Host ""
         Write-Host "============================================================" -ForegroundColor Cyan
-        Write-Host "            NETWORK MONITOR INITIALIZATION" -ForegroundColor Cyan
+        Write-Host "            BlameTheISP $appVersion" -ForegroundColor Cyan
         Write-Host "============================================================" -ForegroundColor Cyan
         Write-Host ""
         return
@@ -956,7 +956,7 @@ function Show-StartScreen
     $targets = ($monitoringTargets | ForEach-Object { $_.Name }) -join ", "
 
     $rows = @(
-        Join-Segments @(New-Segment "Shows whether a problem is your router, ISP or DNS.") ($width - 4)
+        Join-Segments @(New-Segment "Is it your router, your ISP or DNS? Find out before you call.") ($width - 4)
         Join-Segments @(New-Segment "") ($width - 4)
         Join-Segments @((New-Segment "Targets   " "Dim"), (New-Segment $targets)) ($width - 4)
         Join-Segments @((New-Segment "Reports   " "Dim"), (New-Segment "Saved in the logs folder")) ($width - 4)
@@ -969,7 +969,7 @@ function Show-StartScreen
     )
 
     Write-Host ""
-    Get-Panel "NETWORK MONITOR $appVersion" $rows $width | ForEach-Object { Write-Host $_ }
+    Get-Panel "BlameTheISP $appVersion" $rows $width | ForEach-Object { Write-Host $_ }
     Write-Host ""
 }
 
@@ -1143,7 +1143,7 @@ function Get-DashboardLines
     $remainingText = "{0:00}:{1:00}:{2:00} left" -f [math]::Floor($remaining.TotalHours), $remaining.Minutes, $remaining.Seconds
     $percent = [math]::Min(100, ($now - $StartTime).TotalSeconds / $durationSeconds * 100)
 
-    $title = " NETWORK MONITOR"
+    $title = " BlameTheISP"
     $version = "  $appVersion"
     $gap = [math]::Max(1, $Width - $title.Length - $version.Length - $remainingText.Length - 1)
 
@@ -2695,7 +2695,7 @@ function Render-DashboardHeader
 
     Write-Host ""
     Write-Host "============================================================================================================" -ForegroundColor Cyan
-    Write-Host "                                         NETWORK MONITOR DASHBOARD"
+    Write-Host "                                              BlameTheISP $appVersion"
     Write-Host "============================================================================================================" -ForegroundColor Cyan
 
     Write-Host ""
@@ -3433,7 +3433,7 @@ function createTargetChart(canvasId, labels, pingData, jitterData, lossData)
 
 <head>
 
-<title>Network Monitor Report</title>
+<title>BlameTheISP Report</title>
 
 <style>
 
@@ -3559,7 +3559,7 @@ tr:hover
 
 <body>
 
-<h1>NETWORK MONITOR REPORT</h1>
+<h1>BlameTheISP Report</h1>
 
 <div>
     <strong>Generated At:</strong> $generatedAtMarker

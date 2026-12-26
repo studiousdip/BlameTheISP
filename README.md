@@ -1,11 +1,13 @@
-# PowerShell-NetworkLog
+# BlameTheISP
 
-[![Checks](https://github.com/studiousdip/PowerShell-NetworkLog/actions/workflows/checks.yml/badge.svg)](https://github.com/studiousdip/PowerShell-NetworkLog/actions/workflows/checks.yml)
-[![Release](https://img.shields.io/github/v/release/studiousdip/PowerShell-NetworkLog)](https://github.com/studiousdip/PowerShell-NetworkLog/releases/latest)
+[![Checks](https://github.com/studiousdip/BlameTheISP/actions/workflows/checks.yml/badge.svg)](https://github.com/studiousdip/BlameTheISP/actions/workflows/checks.yml)
+[![Release](https://img.shields.io/github/v/release/studiousdip/BlameTheISP)](https://github.com/studiousdip/BlameTheISP/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![PowerShell 5.1 and 7+](https://img.shields.io/badge/PowerShell-5.1%20%7C%207%2B-5391FE)
 
-A real-time network monitor for Windows that tells you **where** a connection problem is: your router, your ISP, or DNS. It's a single PowerShell script with nothing to install.
+**Is it your router, your ISP or DNS? Find out before you call.**
+
+BlameTheISP is a real-time network monitor and speed test for Windows that tells you **where** a connection problem is. It's a single PowerShell script with nothing to install.
 
 ![Live dashboard in Windows Terminal](docs/dashboard.png)
 
@@ -30,10 +32,10 @@ Administrator rights are not needed. [Windows Terminal](https://aka.ms/terminal)
 
 ## Quick start
 
-Download the [latest release](https://github.com/studiousdip/PowerShell-NetworkLog/releases/latest) (Source code, zip) and extract it, or clone the repository with `git clone https://github.com/studiousdip/PowerShell-NetworkLog.git`. Then open a terminal in the folder and run:
+Download the [latest release](https://github.com/studiousdip/BlameTheISP/releases/latest) (Source code, zip) and extract it, or clone the repository with `git clone https://github.com/studiousdip/BlameTheISP.git`. Then open a terminal in the folder and run:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\PingMonitorRealtime.ps1
+powershell -ExecutionPolicy Bypass -File .\BlameTheISP.ps1
 ```
 
 For PowerShell 7, use `pwsh` instead of `powershell`.
@@ -43,10 +45,10 @@ Type a duration in minutes, or press Enter to use the default of 1 minute. If yo
 To skip the prompt:
 
 ```powershell
-.\PingMonitorRealtime.ps1 -Minutes 30
+.\BlameTheISP.ps1 -Minutes 30
 ```
 
-For built-in help, run `Get-Help .\PingMonitorRealtime.ps1 -Detailed`.
+For built-in help, run `Get-Help .\BlameTheISP.ps1 -Detailed`.
 
 ## Speed test
 
